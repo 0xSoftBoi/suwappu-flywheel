@@ -120,6 +120,14 @@ function loadGrid(): GridState {
     // The cost basis of that time was wrong too, so claim no profit for it.
     sell.profit = 0;
   }
+  // An ETH entry below $1 comes from such a ledger. Every level looked far in
+  // profit against it, so an active trailing stop is not a real signal and
+  // would sell the holdings at any price.
+  if (g.avgEntryPrice > 0 && g.avgEntryPrice < 1) {
+    for (const level of g.levels) {
+      if (!level.triggered) rearmLevel(level);
+    }
+  }
   g.totalProfit = g.sells.reduce((sum, sell) => sum + (sell.profit ?? 0), 0);
   return g;
 }
@@ -195,7 +203,7 @@ async function updateDynamicLevels(grid: GridState): Promise<void> {
   }
 }
 
-/** The owner turned the sell down or let it lapse, so wait for a new signal. */
+/** Drop an active trailing stop, so the level waits for a new signal. */
 function rearmLevel(level: GridLevel): void {
   level.trailingActive = false;
   level.highWatermark = 0;

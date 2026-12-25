@@ -100,9 +100,9 @@ export class ExecutionLockError extends Error {
 }
 
 /**
- * The server checks expiry before it re-quotes an approved trade and does not
- * check it again when it uses the approval, so a request that lost its answer
- * can still execute shortly after the approval has lapsed.
+ * The server checks expiry when it validates an approved trade, but not again
+ * at the moment it uses the approval, so a request that lost its answer can
+ * still execute shortly after the approval has lapsed.
  */
 const APPROVAL_IN_FLIGHT_MS = 5 * 60 * 1000;
 

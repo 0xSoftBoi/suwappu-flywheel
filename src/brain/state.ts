@@ -143,6 +143,8 @@ export function loadState(): FlywheelState {
     trade.amountOut = fill.toAmount;
     trade.reward = undefined;
     trade.profitable = undefined;
+    // Those scores could only scale live buys up, to twice the base amount.
+    state.adjustments.dcaAmountMultiplier = Math.min(1, state.adjustments.dcaAmountMultiplier);
   }
   return state;
 }
