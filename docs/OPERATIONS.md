@@ -71,7 +71,7 @@ When an organization policy requires approval, the intent moves to `awaiting_app
 - **Pending:** each live run checks the decision and stops there.
 - **Approved:** the next live run gets a fresh quote, simulates it and submits the approval. If the price is below the approved minimum, it tries again on later runs until the approval expires.
 - **Denied:** the intent closes as not executed. Grid waits for a new signal on that level and the scalper pauses for five minutes, so a denial is not followed by the same request.
-- **Expired:** the intent closes. A DCA run then goes on to its current buy, which asks for a new approval.
+- **Expired:** the intent closes. A DCA run then goes on to its current buy, which asks for a new approval. If the approval was submitted within the last five minutes, the intent stays `outcome_unknown` until that time has passed, because the submission may still execute.
 - **Used, but no swap ID received:** `needs_review`.
 
 Approvals last about 15 minutes, so a daily job alone cannot complete one. Have someone approve and rerun the command. The scalper is a poor fit for a wallet with an approval policy: its signals are older than the decision, and a stop-loss sell waits for approval too.
@@ -88,7 +88,7 @@ Settling takes the execution lock and never submits anything.
 
 ## Ledgers written before 2.1
 
-The swap status API reports amounts in base units (`5000000` for 5 USDC). Versions before 2.1 stored them as token amounts. Flywheel now converts new fills and, when it loads DCA history, grid sells, learning trades and the journal, corrects old rows by comparing them with the terms of their intent. Corrected grid sells report no profit, because their cost basis was wrong too.
+The swap status API reports amounts in base units (`5000000` for 5 USDC). Versions before 2.1 stored them as token amounts. Flywheel now converts new fills and, when it loads DCA history, grid sells, learning trades and the journal, corrects old rows by comparing them with the terms of their intent. Corrected grid sells report no profit, because their cost basis was wrong too. Active trailing stops from such a ledger are dropped, because every level looked far in profit against it, and a DCA multiplier above 1 that was learned from it returns to 1.
 
 It does not correct `scalper-live-state.json`. If a live position there has an entry price below $1, the live scalper refuses to start. Back up the file, take the real amounts from your swap history, correct `position` and the totals by hand, and start it again.
 

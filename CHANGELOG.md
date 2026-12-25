@@ -10,7 +10,9 @@
 - convert swap amounts from base units before accounting, and correct DCA, grid and learning rows that earlier versions stored unconverted;
 - skip the action when a price is missing; it was read as 0, which could trip every trailing grid sell and log a full drawdown;
 - check the USDC balance of the managed wallet, not of the watched `WALLET_ADDRESS`, before a live buy;
-- discard a decision whose quote or simulation request fails instead of executing it on a later run.
+- discard a decision whose quote or simulation request fails instead of executing it on a later run;
+- drop trailing stops that a base-unit ledger activated; the first live run after upgrading would have sold most of the ETH at any price;
+- keep a lapsed approval open for five minutes after it was submitted, because that submission may still execute.
 
 ### Added
 
@@ -28,6 +30,7 @@
 ### Fixed
 
 - `--interval`, `--limit` and `--chain` used their default as the number base, so `watch --interval 300` scanned without a pause and `--limit 50` returned 100;
+- a scalper stopped while it checked a trade left its execution lock behind and could not trade after a restart;
 - lending markets without a reported supply, the TUI's utilization figure (100 times too high), and the CLI's reported version.
 
 ### Repository
