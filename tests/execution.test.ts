@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ExecutionLockError, listExecutionJournal, runManagedExecution } from "../src/execution";
 import { StateFileError } from "../src/storage";
+import { checkGrid } from "../src/strategies/grid";
 import { operationTimeoutMs, simulateManagedSwap } from "../src/suwappu";
 
 const originalFetch = globalThis.fetch;
@@ -178,6 +179,104 @@ describe("durable managed execution", () => {
     });
 
     expect(result.intent.phase).toBe("outcome_unknown");
+  });
+
+  const usdcBuy = (getQuote = async () => ({ id: "q", toAmount: "0.002" })) => runManagedExecution({
+    apiKey: "test-key",
+    strategy: "dca",
+    actionKey: "buy",
+    terms: { fromToken: "USDC", toToken: "ETH", amount: "5", chain: "base" },
+    getQuote,
+  });
+
+  it("keeps one key when a 400 may hide a broadcast and the retry is refused", async () => {
+    const answers: Array<[unknown, number]> = [
+      [{ error: "Validation Error", message: "Swap broadcast outcome unknown" }, 400],
+      [{ success: false, error: "blocked", error_code: "POLICY_VIOLATION" }, 403],
+      [{ success: true, swap_id: 5, status: "submitted", tx_hash: null }, 200],
+    ];
+    const keys: Array<string | null> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith("/swap/simulate")) return jsonResponse({ quote_id: "q", would_execute: true });
+      keys.push(new Headers(init?.headers).get("Idempotency-Key"));
+      return jsonResponse(...answers[keys.length - 1]);
+    }) as typeof fetch;
+
+    expect((await usdcBuy()).intent.phase).toBe("outcome_unknown");
+    expect((await usdcBuy()).intent.phase).toBe("outcome_unknown");
+    expect((await usdcBuy()).intent.phase).toBe("submitted");
+    expect(new Set(keys).size).toBe(1);
+    expect(listExecutionJournal()).toHaveLength(1);
+  });
+
+  it("does not close a lapsed approval whose submission lost its answer", async () => {
+    let expiresAt = new Date(Date.now() + 60_000).toISOString();
+    let approval = "pending";
+    const bodies: unknown[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/swap/simulate")) return jsonResponse({ quote_id: "q", would_execute: true });
+      if (url.endsWith("/approvals/ap1")) {
+        return jsonResponse({ success: true, approval_id: "ap1", status: approval, expires_at: expiresAt });
+      }
+      bodies.push(JSON.parse(String(init?.body)));
+      if (bodies.length === 2) throw new TypeError("connection reset after request");
+      return jsonResponse({ success: false, status: "pending", approval_id: "ap1", expires_at: expiresAt }, 202);
+    }) as typeof fetch;
+
+    expect((await usdcBuy()).intent.phase).toBe("awaiting_approval");
+    expect((await usdcBuy()).intent.phase).toBe("awaiting_approval");
+    approval = "approved";
+    expect((await usdcBuy()).intent.phase).toBe("outcome_unknown");
+    expiresAt = new Date(Date.now() - 1000).toISOString();
+    expect((await usdcBuy()).intent.phase).toBe("outcome_unknown");
+    approval = "consumed";
+    expect((await usdcBuy()).intent.phase).toBe("needs_review");
+    expect(bodies).toEqual([{ quote_id: "q" }, { approval_id: "ap1" }]);
+  });
+
+  it("converts base-unit swap amounts before they reach accounting", async () => {
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/swap/simulate")) return jsonResponse({ quote_id: "q", would_execute: true });
+      if (url.endsWith("/swap/execute")) return jsonResponse({ swap_id: 8, status: "completed", tx_hash: "0xabc" });
+      return jsonResponse({
+        swap_id: 8, status: "completed", tx_hash: "0xabc", from_amount: "5000000", to_amount: "2100000000000000",
+      });
+    }) as typeof fetch;
+
+    const { intent } = await usdcBuy();
+    expect(intent.actualFromAmount).toBe("5");
+    expect(intent.actualToAmount).toBe("0.0021");
+  });
+
+  it("does not sell on a trailing stop that an old base-unit ledger activated", async () => {
+    const at = "2026-10-01T00:00:00.000Z";
+    const save = (name: string, value: unknown) => writeFileSync(join(testStateDir, name), JSON.stringify(value));
+    save("execution-journal.json", [{
+      id: "fw.dca.old", strategy: "dca", actionKey: "buy", phase: "completed", swapId: "1",
+      terms: { fromToken: "USDC", toToken: "ETH", amount: "50", chain: "base" }, quotedToAmount: "0.014285",
+      actualFromAmount: "50000000", actualToAmount: "14285714285714285", createdAt: at, updatedAt: at, accountedAt: at,
+    }]);
+    save("dca-history.json", [{
+      timestamp: at, token: "ETH", amount: "50000000", price: 3500, toAmount: "14285714285714285", chain: "base",
+      executionStatus: "completed", intentId: "fw.dca.old",
+    }]);
+    save("grid-state.json", {
+      avgEntryPrice: 3.5e-9, totalEthHeld: 14285714285714285, totalUsdcSpent: 50000000, lastATRPct: 2, sells: [], totalProfit: 0,
+      levels: [0.25, 0.25, 0.5].map((sellPct) => ({
+        pctAboveEntry: 0.02, sellPct, triggered: false, trailingActive: true, highWatermark: 3500, callbackPct: 0.015, activatedAt: at,
+      })),
+    });
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      if (String(input).includes("/v1/agent/prices")) return jsonResponse({ prices: { ETH: { usd: 3300 } } });
+      return jsonResponse({}, 500);
+    }) as typeof fetch;
+
+    const result = await checkGrid({ execute: true, json: true });
+    expect(result.avgEntry).toBeCloseTo(3500, 0);
+    expect(result.levelsToTrigger).toEqual([]);
+    expect(readFileSync(join(testStateDir, "grid-state.json"), "utf-8")).not.toContain('"trailingActive": true');
   });
 
   it("fails closed instead of replacing a corrupt execution journal", () => {
