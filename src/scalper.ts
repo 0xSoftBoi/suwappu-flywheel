@@ -6,7 +6,9 @@
  */
 import { createClient } from "@suwappu/sdk";
 import { requireEnv, log } from "./utils.js";
+import { apiBaseUrl, getManagedQuote, requireManagedWallet } from "./suwappu.js";
 import {
+  describeExecution,
   getUnaccountedExecution,
   markExecutionAccounted,
   runManagedExecution,
@@ -40,6 +42,7 @@ const BINANCE_TICKER = "https://data-api.binance.vision/api/v3/ticker/price";
 const MAX_TRADES_PER_HOUR = 6;
 const MAX_DAILY_LOSS_USD = 5;
 const COOLDOWN_AFTER_LOSS_MS = 5 * 60 * 1000;
+const COOLDOWN_AFTER_REFUSED_APPROVAL_MS = 5 * 60 * 1000;
 const TRAILING_STOP_PCT = 0.01;
 const TRAILING_ACTIVATE_PCT = 0.003; // activate trailing after +0.3%
 const HARD_STOP_PCT = 0.01;
@@ -205,7 +208,9 @@ async function getDetailedCandles(symbol: string, interval: string, limit: numbe
 async function getCurrentPrice(): Promise<number> {
   const res = await fetch(`${BINANCE_TICKER}?symbol=ETHUSDC`);
   const data = await res.json() as { price: string };
-  return parseFloat(data.price);
+  const price = parseFloat(data.price);
+  if (!Number.isFinite(price) || price <= 0) throw new Error("Binance returned no ETH price");
+  return price;
 }
 
 // ── Indicator math ──
@@ -346,35 +351,26 @@ async function runScalperManaged(
   actionKey: "buy" | "sell",
   terms: EconomicTerms,
 ): Promise<ExecutionIntent> {
-  const client = createClient({ apiKey });
   const receipt = await runManagedExecution({
     apiKey,
     strategy: "scalper",
     actionKey,
     terms,
-    getQuote: async () => {
-      const quote = await client.getQuote(
-        terms.fromToken,
-        terms.toToken,
-        parseFloat(terms.amount),
-        terms.chain,
-      );
-      return { id: quote.id, toAmount: quote.toAmount };
-    },
+    getQuote: () => getManagedQuote(apiKey, terms),
     walletAddress: process.env.SUWAPPU_MANAGED_WALLET_ADDRESS,
   });
   return receipt.intent;
 }
 
 async function paperBuy(apiKey: string, amount: number) {
-  const client = createClient({ apiKey });
+  const client = createClient({ apiKey, baseUrl: apiBaseUrl() });
   const quote = await client.getQuote("USDC", "ETH", amount, "base");
   const ethAmount = parseFloat(quote.toAmount);
   return { ethAmount, price: amount / ethAmount, txHash: "paper" };
 }
 
 async function paperSell(apiKey: string, ethAmount: number) {
-  const client = createClient({ apiKey });
+  const client = createClient({ apiKey, baseUrl: apiBaseUrl() });
   const quote = await client.getQuote("ETH", "USDC", ethAmount, "base");
   const usdcReceived = parseFloat(quote.toAmount);
   return { usdcReceived, price: usdcReceived / ethAmount, txHash: "paper" };
@@ -555,11 +551,24 @@ export async function runScalper(opts: {
       `Scalper amount ${opts.amount} exceeds live cap ${maxLiveTradeUsd}; change SUWAPPU_MAX_TRADE_USD deliberately to raise it`,
     );
   }
+  // A missing interval would turn the loop into a request flood.
+  if (!Number.isFinite(opts.interval) || opts.interval < 1) {
+    throw new Error("Scalper interval must be at least 1 second");
+  }
   const apiKey = requireEnv("SUWAPPU_API_KEY");
+  if (!opts.dryRun) await requireManagedWallet(apiKey);
   const state = loadScalperState(opts.dryRun);
+  // An ETH entry below $1 can only be a fill that a version before 2.1
+  // recorded in base units. Its stops would act on nonsense.
+  if (!opts.dryRun && state.position && state.position.entryPrice < 1) {
+    throw new Error(
+      "scalper-live-state.json holds a position recorded in base units by an earlier version; see \"Ledgers written before 2.1\" in docs/OPERATIONS.md",
+    );
+  }
   let tickNum = 0;
   let cachedFear = 8;
   let lastFearFetch = 0;
+  let approvalCooldownUntil = 0;
 
   log("scalper", `Starting — ${opts.dryRun ? "PAPER" : "LIVE"} | $${opts.amount}/trade | ${opts.interval}s interval`);
 
@@ -635,10 +644,11 @@ export async function runScalper(opts: {
                   log("scalper", `Swap ${reconciled.swapId ?? reconciled.id} completed but final amounts/state could not be accounted; holding`);
                 }
               } else if (reconciled.phase === "failed") {
+                if (reconciled.approvalId) approvalCooldownUntil = Date.now() + COOLDOWN_AFTER_REFUSED_APPROVAL_MS;
                 markExecutionAccounted(reconciled.id);
-                log("scalper", `Prior ${reconciled.actionKey} was not executed: ${reconciled.error ?? reconciled.swapStatus ?? "failed"}`);
+                log("scalper", `Prior ${reconciled.actionKey}: ${describeExecution(reconciled)}`);
               } else {
-                log("scalper", `Waiting on ${reconciled.actionKey} intent ${reconciled.id} (${reconciled.swapStatus ?? reconciled.phase})`);
+                log("scalper", `Waiting on ${reconciled.actionKey}: ${describeExecution(reconciled)}`);
               }
             } catch (error) {
               log("scalper", `Reconciliation deferred: ${error instanceof Error ? error.message : String(error)}`);
@@ -647,7 +657,7 @@ export async function runScalper(opts: {
         }
       }
 
-      if (!hadPendingExecution) action = decideAction(signals, state.position, state);
+      if (!hadPendingExecution && Date.now() >= approvalCooldownUntil) action = decideAction(signals, state.position, state);
 
       // Execute
       if (action === "buy" && !state.position) {
@@ -682,11 +692,9 @@ export async function runScalper(opts: {
               markExecutionAccounted(intent.id);
             } else if (intent.phase === "failed") {
               markExecutionAccounted(intent.id);
-              log("scalper", `Buy not executed: ${intent.error ?? intent.swapStatus ?? "failed"}`);
-            } else if (intent.phase === "completed") {
-              log("scalper", `BUY completed as swap ${intent.swapId ?? intent.id}, but final amounts are unavailable; position remains closed until they reconcile`);
+              log("scalper", `BUY ${describeExecution(intent)}`);
             } else {
-              log("scalper", `BUY SUBMITTED: intent ${intent.id}${intent.swapId ? ` | swap ${intent.swapId}` : ""}; position remains closed until confirmed`);
+              log("scalper", `BUY ${describeExecution(intent)} The position stays closed until it is confirmed.`);
             }
           }
         } catch (e: any) {
@@ -729,11 +737,9 @@ export async function runScalper(opts: {
               markExecutionAccounted(intent.id);
             } else if (intent.phase === "failed") {
               markExecutionAccounted(intent.id);
-              log("scalper", `Sell not executed: ${intent.error ?? intent.swapStatus ?? "failed"}`);
-            } else if (intent.phase === "completed") {
-              log("scalper", `SELL completed as swap ${intent.swapId ?? intent.id}, but final amounts are unavailable; position remains unchanged until they reconcile`);
+              log("scalper", `SELL ${describeExecution(intent)}`);
             } else {
-              log("scalper", `SELL SUBMITTED: intent ${intent.id}${intent.swapId ? ` | swap ${intent.swapId}` : ""}; position remains open until confirmed`);
+              log("scalper", `SELL ${describeExecution(intent)} The position stays open until it is confirmed.`);
             }
           }
         } catch (e: any) {

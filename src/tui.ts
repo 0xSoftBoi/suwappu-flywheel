@@ -19,6 +19,7 @@ try {
 } catch {}
 
 import { createClient } from "@suwappu/sdk";
+import { apiBaseUrl, getTokenPrices, getTokenPriceUsd, type TokenPrice } from "./suwappu.js";
 import { requireEnv, log } from "./utils.js";
 import { getFearIndex, fearMultiplier, executeDCA, getUSDCBalance, getETHBalance, getDCAHistory } from "./strategies/dca.js";
 import { scanArb, executeArb } from "./strategies/arb.js";
@@ -293,7 +294,7 @@ interface AppState {
   recentTrades: Array<{ time: string; strategy: string; token: string; amount: number; out: number; price: number }>;
   // Strategy data
   arbOpps: Array<{ token: string; buy: string; sell: string; spread: number; profit: number; viable: boolean }>;
-  yieldMarkets: Array<{ pair: string; apy: number; utilization: number; supply: number }>;
+  yieldMarkets: Array<{ pair: string; apy: number; utilization: number; supply: number | null }>;
   predictions: Array<{ question: string; yes: number; no: number; mispricing: number; volume: string }>;
   // Scroll & selection
   tradeScrollOffset: number;
@@ -356,18 +357,14 @@ async function silencedAsync<T>(fn: () => Promise<T>): Promise<T> {
 
 // ── API client ──
 function getClient() {
-  return createClient({ apiKey: requireEnv("SUWAPPU_API_KEY") });
+  return createClient({ apiKey: requireEnv("SUWAPPU_API_KEY"), baseUrl: apiBaseUrl() });
 }
 
 const apiKey = requireEnv("SUWAPPU_API_KEY");
 const walletAddress = process.env.WALLET_ADDRESS || "";
 
-async function fetchPrices(): Promise<Record<string, { usd: number; change_24h: number }>> {
-  const res = await fetch("https://api.suwappu.bot/v1/agent/prices?symbols=ETH,BTC,SOL", {
-    headers: { Authorization: `Bearer ${apiKey}` },
-  });
-  const data = await res.json() as any;
-  return data.prices || {};
+function fetchPrices(): Promise<Record<string, TokenPrice>> {
+  return getTokenPrices(apiKey, ["ETH", "BTC", "SOL"]);
 }
 
 // ── Data loading ──
@@ -409,7 +406,7 @@ async function refreshDashboard() {
     const ethPrice = prices.ETH?.usd ?? 0;
     const [usdcBal, ethBal] = balances;
 
-    if (usdcBal >= 0 && ethBal >= 0) {
+    if (usdcBal >= 0 && ethBal >= 0 && ethPrice > 0) {
       updatePortfolio(brainState, usdcBal, ethBal, ethPrice);
       const totalVal = usdcBal + ethBal * ethPrice;
       const pnl = totalVal - brainState.portfolio.startingCapital;
@@ -626,9 +623,9 @@ async function executeRun() {
       const dcaResult = await silencedAsync(() => executeDCA(client, { token: "ETH", amount: String(amount), chain: "base", dryRun: state.dryRun, json: true }));
       if (dcaResult.executed) {
         syncFromDCAHistory(brainState);
-        push(`  ${t.positive}\u2713 Bought ${dcaResult.toAmount} ETH @ ${fmtUsd(dcaResult.price)}${c.reset}`);
-      } else if (dcaResult.submitted) {
-        push(`  ${t.warning}\u23f3 Submitted${dcaResult.swapId ? ` swap ${dcaResult.swapId}` : ""}; waiting for confirmation${c.reset}`);
+        push(`  ${t.positive}\u2713 Bought ${dcaResult.toAmount} ${dcaResult.token} @ ${fmtUsd(dcaResult.price)}${c.reset}`);
+      } else if (dcaResult.note) {
+        push(`  ${t.warning}\u23f3 ${dcaResult.note}${c.reset}`);
       } else if (dcaResult.skipped) {
         push(`  ${t.warning}\u26a0 Skipped: ${dcaResult.skipReason}${c.reset}`);
       }
@@ -646,13 +643,7 @@ async function executeRun() {
     // Brain
     push("");
     push(`${t.warning}\u25b8 Brain Learn${c.reset}`);
-    const scored = await backfillRewards(brainState, async (token: string) => {
-      const res = await fetch(`https://api.suwappu.bot/v1/agent/prices?symbols=${token}`, {
-        headers: { Authorization: `Bearer ${apiKey}` },
-      });
-      const data = await res.json() as any;
-      return data.prices?.[token]?.usd ?? 0;
-    });
+    const scored = await backfillRewards(brainState, async (token: string) => await getTokenPriceUsd(apiKey, token) ?? 0);
     const adaptation = adaptParameters(brainState);
     push(`  Scored ${scored} trade(s) | ${adaptation.reason}`);
 
@@ -1050,7 +1041,7 @@ function renderYield(layout: Layout): string {
   for (const m of state.yieldMarkets) {
     const apyColor = m.apy >= 5 ? t.positive : m.apy >= 2 ? t.warning : t.muted;
     out += text(3, row,
-      `${pad(m.pair, 25)} ${apyColor}${pad(fmtPct(m.apy, false), 12)}${c.reset} ${pad(fmtPct(m.utilization * 100, false), 12)} ${pad(fmtUsd(m.supply), 12)}`
+      `${pad(m.pair, 25)} ${apyColor}${pad(fmtPct(m.apy, false), 12)}${c.reset} ${pad(fmtPct(m.utilization, false), 12)} ${pad(m.supply === null ? "n/a" : fmtUsd(m.supply), 12)}`
     );
     row++;
   }

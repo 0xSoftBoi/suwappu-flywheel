@@ -20,7 +20,14 @@ export async function scanPredictions(
   opts: { top?: number; minVolume?: number; json?: boolean }
 ): Promise<PredictAlert[]> {
   const top = opts.top ?? 10;
-  const markets = await client.predict.markets(undefined, top);
+  const markets = await client.predict.markets(undefined, top).catch((error: Error) => {
+    // HTTP 451 is a compliance decision. Show the server's reason and stop.
+    const body = /^Suwappu API error 451: (.*)$/s.exec(error.message)?.[1];
+    if (body === undefined) throw error;
+    let message = "Prediction markets are not available in your region.";
+    try { message = JSON.parse(body).message ?? message; } catch {}
+    throw new Error(message);
+  });
   const alerts: PredictAlert[] = [];
 
   for (const m of markets) {

@@ -7,7 +7,7 @@ interface YieldOpportunity {
   supplyApy: number;
   borrowApy: number;
   utilization: number;
-  totalSupply: number;
+  totalSupply: number | null;
   loanToken: string;
   collateralToken: string;
 }
@@ -44,9 +44,11 @@ export async function scanYield(
     console.log("  Market                     Supply APY   Utilization   TVL");
     console.log("  " + "─".repeat(62));
     for (const m of opportunities) {
-      const tvl = m.totalSupply > 1e6
-        ? `${formatUsd(m.totalSupply / 1e6)}M`
-        : `${formatUsd(m.totalSupply / 1e3)}K`;
+      const tvl = m.totalSupply === null
+        ? "n/a"
+        : m.totalSupply > 1e6
+          ? `${formatUsd(m.totalSupply / 1e6)}M`
+          : `${formatUsd(m.totalSupply / 1e3)}K`;
       console.log(
         `  ${m.pair.padEnd(25)} ${m.supplyApy.toFixed(2)}%`.padEnd(42) +
         `${m.utilization.toFixed(1)}%`.padEnd(14) + tvl

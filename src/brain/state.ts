@@ -4,6 +4,7 @@
  */
 import { join } from "path";
 import { homedir } from "os";
+import { correctedFill } from "../execution.js";
 import { readJsonFile, writeJsonAtomic } from "../storage.js";
 
 const STATE_DIR = join(homedir(), ".suwappu-flywheel");
@@ -130,6 +131,19 @@ export function loadState(): FlywheelState {
     state.portfolio.maxDrawdownObserved = peak > 0 ? Math.max(0, (peak - current) / peak) : 0;
   }
   if (!Array.isArray(state.portfolio.rollingReturns30d)) state.portfolio.rollingReturns30d = [];
+  // Versions before 2.1 could record a fill in base units. Correct the amounts
+  // and drop the score that was computed from them.
+  for (const trade of state.trades) {
+    const fill = correctedFill(trade.intentId, trade.amountIn);
+    if (!fill) continue;
+    if (trade.strategy === "dca") state.portfolio.totalInvested += fill.fromAmount - trade.amountIn;
+    // A sell's cost basis was wrong as well; without one it is never scored.
+    if (trade.strategy === "grid_sell") trade.priceAtEntry = 0;
+    trade.amountIn = fill.fromAmount;
+    trade.amountOut = fill.toAmount;
+    trade.reward = undefined;
+    trade.profitable = undefined;
+  }
   return state;
 }
 
@@ -198,6 +212,11 @@ export function syncFromDCAHistory(state: FlywheelState): number {
     );
 
     for (const entry of history) {
+      const fill = correctedFill(entry.intentId, Number(entry.amount));
+      if (fill) {
+        entry.amount = String(fill.fromAmount);
+        entry.toAmount = String(fill.toAmount);
+      }
       // Before the execution journal existed, DCA history was written as soon
       // as a submission was accepted. Those legacy rows cannot prove a fill.
       if (entry.executionStatus !== "completed" && entry.executionStatus !== "confirmed") continue;

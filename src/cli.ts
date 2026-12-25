@@ -18,7 +18,8 @@ try {
   }
 } catch {}
 
-import { Command } from "commander";
+import { Command, InvalidArgumentError } from "commander";
+import packageJson from "../package.json" with { type: "json" };
 import { createClient } from "@suwappu/sdk";
 import { requireEnv, log } from "./utils.js";
 import { scanYield } from "./strategies/yield.js";
@@ -32,21 +33,33 @@ import { getCandles, calcRSI, rsiMultiplier, calcATRPct } from "./indicators.js"
 import { backfillRewards } from "./brain/reward.js";
 import { adaptParameters, logAgentState } from "./brain/adapt.js";
 import { generatePortfolioReport, getRecommendedSize, formatPortfolioReport } from "./portfolio.js";
-import { listExecutionJournal, reconcileExecutionJournal } from "./execution.js";
+import { describeExecution, listExecutionJournal, reconcileExecutionJournal, settleExecution } from "./execution.js";
+import { apiBaseUrl, getTokenPrices, getTokenPriceUsd } from "./suwappu.js";
 
 function getClient() {
-  return createClient({ apiKey: requireEnv("SUWAPPU_API_KEY") });
+  return createClient({ apiKey: requireEnv("SUWAPPU_API_KEY"), baseUrl: apiBaseUrl() });
+}
+
+/**
+ * Commander passes the previous value as a second argument. Handing it a bare
+ * `parseInt` used the default as the radix: `--interval 300` became NaN and
+ * `--limit 50` became 100.
+ */
+function positiveInt(value: string): number {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) throw new InvalidArgumentError("Expected a positive whole number.");
+  return parsed;
 }
 
 const program = new Command()
   .name("suwappu-flywheel")
   .description("Suwappu strategy lab and outcome-safe managed-execution reference")
-  .version("1.0.0");
+  .version(packageJson.version);
 
 // ── Yield ──
 program.command("yield").description("Scan lending markets for best APY")
-  .option("--chain <id>", "chain ID", parseInt, 8453)
-  .option("--top <n>", "show top N markets", parseInt, 10)
+  .option("--chain <id>", "chain ID", positiveInt, 8453)
+  .option("--top <n>", "show top N markets", positiveInt, 10)
   .option("--min-apy <n>", "minimum APY filter", parseFloat, 0)
   .option("--json", "JSON output")
   .action(async (opts) => {
@@ -100,7 +113,7 @@ program.command("arb").description("Scan for cross-chain price opportunities")
 
 // ── Predict ──
 program.command("predict").description("Screen prediction markets for YES+NO price-sum deviations")
-  .option("--top <n>", "number of markets", parseInt, 10)
+  .option("--top <n>", "number of markets", positiveInt, 10)
   .option("--json", "JSON output")
   .action(async (opts) => {
     try { await scanPredictions(getClient(), opts); }
@@ -131,13 +144,10 @@ program.command("status").description("Portfolio dashboard")
 
       // Price check (direct API call to avoid npm SDK ?token= bug)
       const apiKey = requireEnv("SUWAPPU_API_KEY");
-      const priceRes = await fetch("https://api.suwappu.bot/v1/agent/prices?symbols=ETH,BTC,SOL", {
-        headers: { Authorization: `Bearer ${apiKey}` },
-      });
-      const priceData = await priceRes.json() as { prices: Record<string, { usd: number; change_24h: number }> };
+      const prices = await getTokenPrices(apiKey, ["ETH", "BTC", "SOL"]);
       console.log();
-      for (const [token, data] of Object.entries(priceData.prices)) {
-        const change = data.change_24h ?? 0;
+      for (const [token, data] of Object.entries(prices)) {
+        const change = data.change_24h;
         console.log(`  ${token.padEnd(5)} $${data.usd.toLocaleString()} (${change >= 0 ? "+" : ""}${change.toFixed(2)}%)`);
       }
 
@@ -156,11 +166,29 @@ program.command("status").description("Portfolio dashboard")
 
 // ── Execution journal ──
 program.command("executions").description("Inspect durable managed-execution intents and reconciliation state")
-  .option("--limit <n>", "number of recent intents", parseInt, 20)
-  .option("--reconcile", "poll known swap IDs before printing (never submits a trade)")
+  .option("--limit <n>", "number of recent intents", positiveInt, 20)
+  .option("--reconcile", "poll known swap IDs and approvals before printing (never submits a trade)")
+  .option("--settle <intent>", "close one unresolved intent after checking swap history; needs --swap-id or --not-executed")
+  .option("--swap-id <id>", "with --settle: the swap that this intent became")
+  .option("--not-executed", "with --settle: you verified that no funds moved")
   .option("--json", "JSON output")
   .action(async (opts) => {
     try {
+      if (opts.settle || opts.swapId || opts.notExecuted) {
+        if (!opts.settle || !!opts.swapId === !!opts.notExecuted) {
+          throw new Error("Use --settle <intent> with exactly one of --swap-id <id> or --not-executed");
+        }
+        const settled = await settleExecution(
+          requireEnv("SUWAPPU_API_KEY"),
+          opts.settle,
+          opts.swapId ? { swapId: opts.swapId } : { notExecuted: true },
+        );
+        if (opts.json) console.log(JSON.stringify({ execution: settled }, null, 2));
+        else if (settled.phase === "completed") {
+          log("executions", `Linked intent ${settled.id} to swap ${settled.swapId}. The next live run of ${settled.strategy} accounts for it.`);
+        } else log("executions", describeExecution(settled));
+        return;
+      }
       const entries = opts.reconcile
         ? await reconcileExecutionJournal(requireEnv("SUWAPPU_API_KEY"))
         : listExecutionJournal(opts.limit);
@@ -177,13 +205,16 @@ program.command("executions").description("Inspect durable managed-execution int
         const swap = entry.swapId ? ` swap=${entry.swapId}` : "";
         const accounted = entry.accountedAt ? " accounted" : "";
         console.log(`${entry.createdAt}  ${entry.strategy}/${entry.actionKey}  ${entry.phase}${swap}${accounted}  intent=${entry.id}`);
+        if (!entry.accountedAt && ["awaiting_approval", "outcome_unknown", "submitting", "needs_review"].includes(entry.phase)) {
+          console.log(`    ${describeExecution(entry)}`);
+        }
       }
     } catch (e: any) { console.error(`Error: ${e.message}`); process.exit(1); }
   });
 
 // ── Watch (continuous monitoring) ──
 program.command("watch").description("Continuously scan for opportunities")
-  .option("--interval <secs>", "scan interval in seconds", parseInt, 300)
+  .option("--interval <secs>", "scan interval in seconds", positiveInt, 300)
   .option("--tokens <list>", "arb tokens", (v: string) => v.split(","), ["ETH", "SOL"])
   .option("--chains <list>", "arb chains", (v: string) => v.split(","), ["base", "arbitrum", "optimism", "ethereum"])
   .option("--min-spread <pct>", "min arb spread %", parseFloat, 0.3)
@@ -243,34 +274,32 @@ program.command("portfolio").description("Risk assessment, Kelly criterion, stra
     syncFromDCAHistory(state);
 
     // Fetch prices + balances
-    const priceRes = await fetch("https://api.suwappu.bot/v1/agent/prices?symbols=ETH,BTC,SOL", {
-      headers: { Authorization: `Bearer ${apiKey}` },
-    });
-    const priceData = await priceRes.json() as any;
-    const prices: Record<string, number> = {};
-    for (const [k, v] of Object.entries(priceData.prices || {})) {
-      prices[k] = (v as any).usd ?? 0;
+    let prices: Record<string, number>;
+    try {
+      const quoted = await getTokenPrices(apiKey, ["ETH", "BTC", "SOL"]);
+      prices = Object.fromEntries(Object.entries(quoted).map(([token, data]) => [token, data.usd]));
+    } catch (e: any) { console.error(`Error: ${e.message}`); process.exit(1); }
+    const ethPrice = prices.ETH;
+    if (ethPrice === undefined) {
+      console.error("Error: ETH price unavailable; not reporting a portfolio value without it");
+      process.exit(1);
     }
-    const ethPrice = prices.ETH ?? 0;
 
     let usdcBal = 0, ethBal = 0;
     if (walletAddress) {
-      [usdcBal, ethBal] = await Promise.all([getUSDCBalance(walletAddress), getETHBalance(walletAddress)]);
-      if (usdcBal < 0) usdcBal = 0;
-      if (ethBal < 0) ethBal = 0;
+      const [usdc, eth] = await Promise.all([getUSDCBalance(walletAddress), getETHBalance(walletAddress)]);
+      // A failed balance read is not an empty wallet: recording it would log a
+      // drawdown that never happened and could pause DCA.
+      if (usdc >= 0 && eth >= 0) updatePortfolio(state, usdc, eth, ethPrice);
+      else console.error("Warning: wallet balance unavailable; the portfolio value below is incomplete");
+      usdcBal = Math.max(usdc, 0);
+      ethBal = Math.max(eth, 0);
     }
 
     const totalValue = usdcBal + ethBal * ethPrice;
-    updatePortfolio(state, usdcBal, ethBal, ethPrice);
 
     // Backfill rewards
-    const getPrice = async (token: string) => {
-      const res = await fetch(`https://api.suwappu.bot/v1/agent/prices?symbols=${token}`, {
-        headers: { Authorization: `Bearer ${apiKey}` },
-      });
-      const data = await res.json() as any;
-      return data.prices?.[token]?.usd ?? 0;
-    };
+    const getPrice = async (token: string) => await getTokenPriceUsd(apiKey, token) ?? 0;
     await backfillRewards(state, getPrice);
     adaptParameters(state);
     saveState(state);
@@ -336,17 +365,12 @@ program.command("run").description("Run full flywheel: DCA buy + Grid sell + Bra
       }
 
       // 3. Get current ETH price
-      const getPrice = async (token: string) => {
-        const res = await fetch(`https://api.suwappu.bot/v1/agent/prices?symbols=${token}`, {
-          headers: { Authorization: `Bearer ${apiKey}` },
-        });
-        const data = await res.json() as { prices?: Record<string, { usd: number }> };
-        return data.prices?.[token]?.usd ?? 0;
-      };
+      const getPrice = async (token: string) => await getTokenPriceUsd(apiKey, token) ?? 0;
       const ethPrice = await getPrice("ETH");
+      if (ethPrice === 0 && !opts.json) log("portfolio", "ETH price unavailable; portfolio value not updated");
 
       // 4. Update portfolio with real balances
-      if (usdcBal >= 0 && ethBal >= 0) {
+      if (usdcBal >= 0 && ethBal >= 0 && ethPrice > 0) {
         updatePortfolio(state, usdcBal, ethBal, ethPrice);
         if (!opts.json) {
           const totalVal = usdcBal + ethBal * ethPrice;
@@ -439,7 +463,7 @@ program.command("run").description("Run full flywheel: DCA buy + Grid sell + Bra
         ]);
         if (newUsdc >= 0 && newEth >= 0) {
           const newPrice = await getPrice("ETH");
-          updatePortfolio(state, newUsdc, newEth, newPrice);
+          if (newPrice > 0) updatePortfolio(state, newUsdc, newEth, newPrice);
         }
       }
 
@@ -469,7 +493,7 @@ program.command("run").description("Run full flywheel: DCA buy + Grid sell + Bra
 program.command("scalp").description("Continuous mean-reversion micro-scalp bot with ML data collection")
   .option("--execute", "execute live trades (default: dry-run)")
   .option("--amount <n>", "trade size in USDC", parseFloat, 2)
-  .option("--interval <secs>", "poll interval in seconds", parseInt, 10)
+  .option("--interval <secs>", "poll interval in seconds", positiveInt, 10)
   .action(async (opts) => {
     const { runScalper } = await import("./scalper.js");
     await runScalper({

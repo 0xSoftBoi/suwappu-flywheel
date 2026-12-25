@@ -15,7 +15,10 @@ import { getCandles, calcATRPct, dynamicGridLevels } from "../indicators.js";
 import { join } from "path";
 import { homedir } from "os";
 import { readJsonFile, writeJsonAtomic } from "../storage.js";
+import { getManagedQuote, getTokenPriceUsd, requireManagedWallet } from "../suwappu.js";
 import {
+  correctedFill,
+  describeExecution,
   getUnaccountedExecution,
   markExecutionAccounted,
   runManagedExecution,
@@ -107,6 +110,16 @@ function loadGrid(): GridState {
   g.sells = (g.sells ?? []).filter((sell) => (
     sell.executionStatus === "completed" || sell.executionStatus === "confirmed"
   ));
+  // Versions before 2.1 could record a sell in base units.
+  for (const sell of g.sells) {
+    const fill = correctedFill(sell.intentId, sell.ethSold);
+    if (!fill) continue;
+    sell.ethSold = fill.fromAmount;
+    sell.usdcReceived = fill.toAmount;
+    sell.price = fill.toAmount / fill.fromAmount;
+    // The cost basis of that time was wrong too, so claim no profit for it.
+    sell.profit = 0;
+  }
   g.totalProfit = g.sells.reduce((sum, sell) => sum + (sell.profit ?? 0), 0);
   return g;
 }
@@ -182,22 +195,11 @@ async function updateDynamicLevels(grid: GridState): Promise<void> {
   }
 }
 
-async function getGridSellQuote(apiKey: string, amount: string): Promise<{ id: string; toAmount: string }> {
-  const quoteRes = await fetch("https://api.suwappu.bot/v1/agent/quote", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ from_token: "ETH", to_token: "USDC", amount, chain: "base" }),
-  });
-  const quote = await quoteRes.json() as {
-    quote_id?: string;
-    amount_out?: string;
-    error?: string;
-    message?: string;
-  };
-  if (!quoteRes.ok || !quote.quote_id || !quote.amount_out) {
-    throw new Error(quote.error ?? quote.message ?? `Grid quote failed (${quoteRes.status})`);
-  }
-  return { id: quote.quote_id, toAmount: quote.amount_out };
+/** The owner turned the sell down or let it lapse, so wait for a new signal. */
+function rearmLevel(level: GridLevel): void {
+  level.trailingActive = false;
+  level.highWatermark = 0;
+  level.activatedAt = undefined;
 }
 
 function finalizeGridSell(
@@ -288,12 +290,8 @@ export async function checkGrid(opts: {
   const apiKey = process.env.SUWAPPU_API_KEY ?? "";
   const execute = opts.execute ?? false;
 
-  // Get current ETH price
-  const priceRes = await fetch("https://api.suwappu.bot/v1/agent/prices?symbols=ETH", {
-    headers: { Authorization: `Bearer ${apiKey}` },
-  });
-  const priceData = await priceRes.json() as { prices?: Record<string, { usd: number }> };
-  const currentPrice = priceData.prices?.ETH?.usd ?? 0;
+  const ethPrice = await getTokenPriceUsd(apiKey, "ETH");
+  const currentPrice = ethPrice ?? 0;
 
   let grid = loadGrid();
   grid = syncWithDCA(grid);
@@ -314,18 +312,17 @@ export async function checkGrid(opts: {
           strategy: "grid",
           actionKey: `level.${i}`,
           terms: pending.terms,
-          getQuote: () => getGridSellQuote(apiKey, pending.terms.amount),
+          getQuote: () => getManagedQuote(apiKey, pending.terms),
           walletAddress: process.env.SUWAPPU_MANAGED_WALLET_ADDRESS,
         });
         if (finalizeGridSell(grid, i, receipt.intent, opts.brainState)) {
           if (!opts.json) log("grid", `  CONFIRMED prior level ${i + 1} swap ${receipt.intent.swapId}`);
         } else if (receipt.intent.phase === "failed") {
+          if (receipt.intent.approvalId) rearmLevel(grid.levels[i]);
           markExecutionAccounted(receipt.intent.id);
-          if (!opts.json) log("grid", `  Prior level ${i + 1} was not executed: ${receipt.intent.error ?? "failed"}`);
-        } else if (receipt.intent.phase === "completed") {
-          if (!opts.json) log("grid", `  Level ${i + 1} completed, but final amounts are unavailable; accounting remains on hold`);
+          if (!opts.json) log("grid", `  Prior level ${i + 1}: ${describeExecution(receipt.intent)}`);
         } else if (!opts.json) {
-          log("grid", `  Level ${i + 1} intent ${receipt.intent.id} is ${receipt.intent.phase}; waiting for final status`);
+          log("grid", `  Level ${i + 1}: ${describeExecution(receipt.intent)}`);
         }
       } catch (error) {
         if (!opts.json) log("grid", `  Level ${i + 1} reconciliation deferred: ${error instanceof Error ? error.message : String(error)}`);
@@ -337,6 +334,14 @@ export async function checkGrid(opts: {
     if (!opts.json) log("grid", "No positions to manage. Run DCA first.");
     saveGridAndAcknowledgeExecutions(grid);
     return { currentPrice, avgEntry: 0, pnlPct: 0, levelsToTrigger: [], totalProfit: grid.totalProfit };
+  }
+
+  // A missing price is not a price of zero, which would trip every trailing sell.
+  if (ethPrice === undefined) {
+    if (opts.json) logJson({ strategy: "grid", action: "skipped", reason: "ETH price unavailable" });
+    else log("grid", "ETH price unavailable; no level was evaluated");
+    saveGridAndAcknowledgeExecutions(grid);
+    return { currentPrice, avgEntry: grid.avgEntryPrice, pnlPct: 0, levelsToTrigger: [], totalProfit: grid.totalProfit };
   }
 
   const pnlPct = ((currentPrice - grid.avgEntryPrice) / grid.avgEntryPrice) * 100;
@@ -419,12 +424,14 @@ export async function checkGrid(opts: {
       if (!opts.json) log("grid", `Selling ${ethToSellStr} ETH → USDC...`);
 
       try {
+        await requireManagedWallet(apiKey);
+        const terms = { fromToken: "ETH", toToken: "USDC", amount: ethToSellStr, chain: "base" };
         const receipt = await runManagedExecution({
           apiKey,
           strategy: "grid",
           actionKey: `level.${levelIdx}`,
-          terms: { fromToken: "ETH", toToken: "USDC", amount: ethToSellStr, chain: "base" },
-          getQuote: () => getGridSellQuote(apiKey, ethToSellStr),
+          terms,
+          getQuote: () => getManagedQuote(apiKey, terms),
           walletAddress: process.env.SUWAPPU_MANAGED_WALLET_ADDRESS,
           context: { referencePrice: currentPrice, avgEntryPrice: grid.avgEntryPrice },
         });
@@ -437,11 +444,9 @@ export async function checkGrid(opts: {
           }
         } else if (intent.phase === "failed") {
           markExecutionAccounted(intent.id);
-          if (!opts.json) log("grid", `  NOT EXECUTED: ${intent.error ?? intent.swapStatus ?? "failed"}`);
-        } else if (intent.phase === "completed") {
-          if (!opts.json) log("grid", "  COMPLETED, but final amounts are unavailable; holdings/P&L remain unchanged until reconciliation returns them.");
+          if (!opts.json) log("grid", `  ${describeExecution(intent)}`);
         } else if (!opts.json) {
-          log("grid", `  SUBMITTED: intent ${intent.id}${intent.swapId ? ` | Swap ${intent.swapId}` : ""} (${intent.swapStatus ?? intent.phase})`);
+          log("grid", `  ${describeExecution(intent)}`);
           log("grid", "  Holdings and realized P&L are unchanged until reconciliation confirms the swap.");
         }
       } catch (e: any) {

@@ -2,8 +2,17 @@ import type { SuwappuClient } from "@suwappu/sdk";
 import { join } from "path";
 import { homedir } from "os";
 import { log, formatUsd, logJson } from "../utils.js";
-import { markExecutionAccounted, runManagedExecution } from "../execution.js";
+import {
+  correctedFill,
+  describeExecution,
+  getUnaccountedExecution,
+  markExecutionAccounted,
+  runManagedExecution,
+  type EconomicTerms,
+  type ExecutionPhase,
+} from "../execution.js";
 import { readJsonFile, writeJsonAtomic } from "../storage.js";
+import { getManagedQuote, getTokenPriceUsd, requireManagedWallet } from "../suwappu.js";
 
 function historyDir(): string {
   return process.env.SUWAPPU_FLYWHEEL_STATE_DIR ?? join(homedir(), ".suwappu-flywheel");
@@ -30,7 +39,15 @@ export interface HistoryEntry {
 }
 
 function loadHistory(): HistoryEntry[] {
-  return readJsonFile(historyFile(), () => [], Array.isArray);
+  const history = readJsonFile<HistoryEntry[]>(historyFile(), () => [], Array.isArray);
+  // Versions before 2.1 could record a fill in base units.
+  for (const entry of history) {
+    const fill = correctedFill(entry.intentId, Number(entry.amount));
+    if (!fill) continue;
+    entry.amount = String(fill.fromAmount);
+    entry.toAmount = String(fill.toAmount);
+  }
+  return history;
 }
 
 function saveHistory(entries: HistoryEntry[]) {
@@ -62,7 +79,8 @@ export async function getUSDCBalance(walletAddress: string): Promise<number> {
       }),
     });
     const json = await res.json() as { result: string };
-    return parseInt(json.result, 16) / 1e6; // USDC has 6 decimals
+    const balance = parseInt(json.result, 16) / 1e6; // USDC has 6 decimals
+    return Number.isFinite(balance) ? balance : -1; // an RPC error body has no result
   } catch {
     return -1; // error — don't block on RPC failure
   }
@@ -81,7 +99,8 @@ export async function getETHBalance(walletAddress: string): Promise<number> {
       }),
     });
     const json = await res.json() as { result: string };
-    return parseInt(json.result, 16) / 1e18;
+    const balance = parseInt(json.result, 16) / 1e18;
+    return Number.isFinite(balance) ? balance : -1;
   } catch {
     return -1;
   }
@@ -96,6 +115,9 @@ interface DCAResult {
   toAmount?: string;
   executed: boolean;
   submitted?: boolean;
+  phase?: ExecutionPhase;
+  /** Where an unfinished live intent stands, for display. */
+  note?: string;
   dryRun: boolean;
   skipped?: boolean;
   skipReason?: string;
@@ -115,12 +137,34 @@ export async function executeDCA(
     json?: boolean;
   }
 ): Promise<DCAResult> {
+  const dryRun = opts.dryRun ?? true;
+  const apiKey = process.env.SUWAPPU_API_KEY ?? "";
+
+  // An unfinished live buy keeps its own terms. Sizing changes from run to run,
+  // so finish that buy instead of comparing it with today's amount.
+  if (!dryRun) {
+    const pending = getUnaccountedExecution("dca", "buy");
+    if (pending) {
+      if (!opts.json) {
+        log("dca", `Resuming intent ${pending.id}: ${pending.terms.amount} ${pending.terms.fromToken} → ${pending.terms.toToken} on ${pending.terms.chain}`);
+      }
+      const capReason = pending.swapId ? undefined : liveCapReason(Number(pending.terms.amount));
+      if (capReason) {
+        if (!opts.json) log("dca", `Skipped: ${capReason}`);
+        return {
+          token: pending.terms.toToken, price: 0, amount: pending.terms.amount, chain: pending.terms.chain,
+          executed: false, dryRun, skipped: true, skipReason: capReason,
+        };
+      }
+      const resumed = await runLiveBuy(apiKey, pending.terms, 0, opts.json);
+      // A lapsed approval proves nothing was sent, so today's buy may go ahead.
+      if (!(resumed.phase === "failed" && resumed.approvalExpired)) return resumed;
+    }
+  }
+
   const token = opts.token ?? "ETH";
   const amount = opts.amount ?? "5";
   const chain = opts.chain ?? "base";
-  const dryRun = opts.dryRun ?? true;
-  const apiKey = process.env.SUWAPPU_API_KEY ?? "";
-  const walletAddress = process.env.WALLET_ADDRESS ?? "";
   const numericAmount = Number(amount);
 
   if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
@@ -133,28 +177,19 @@ export async function executeDCA(
     };
   }
 
-  const maxTradeUsd = Number(process.env.SUWAPPU_MAX_TRADE_USD ?? "1000");
-  if (!dryRun && (!Number.isFinite(maxTradeUsd) || maxTradeUsd <= 0)) {
-    const reason = "SUWAPPU_MAX_TRADE_USD must be a positive number for live DCA";
-    if (!opts.json) log("dca", `Skipped: ${reason}`);
+  const capReason = dryRun ? undefined : liveCapReason(numericAmount);
+  if (capReason) {
+    if (!opts.json) log("dca", `Skipped: ${capReason}`);
     return {
       token, price: 0, amount, chain,
       executed: false, dryRun: false,
-      skipped: true, skipReason: reason,
-    };
-  }
-  if (!dryRun && numericAmount > maxTradeUsd) {
-    const reason = `DCA amount ${amount} exceeds live cap ${maxTradeUsd}; change SUWAPPU_MAX_TRADE_USD deliberately to raise it`;
-    if (!opts.json) log("dca", `Skipped: ${reason}`);
-    return {
-      token, price: 0, amount, chain,
-      executed: false, dryRun,
-      skipped: true, skipReason: reason,
+      skipped: true, skipReason: capReason,
     };
   }
 
-  // Check USDC balance before trading
-  if (!dryRun && walletAddress) {
+  // Check the USDC balance of the wallet that will trade. The RPC is Base only.
+  const walletAddress = dryRun ? "" : await requireManagedWallet(apiKey);
+  if (walletAddress && chain.toLowerCase() === "base") {
     const usdcBal = await getUSDCBalance(walletAddress);
     if (usdcBal >= 0 && usdcBal < numericAmount) {
       const reason = usdcBal < 10
@@ -170,13 +205,20 @@ export async function executeDCA(
   }
 
   // Get current price
-  const priceRes = await fetch(`https://api.suwappu.bot/v1/agent/prices?symbols=${token}`, {
-    headers: { Authorization: `Bearer ${apiKey}` },
-  });
-  const priceData = await priceRes.json() as { prices?: Record<string, { usd: number }> };
-  const price = priceData.prices?.[token]?.usd ?? 0;
+  const currentPrice = await getTokenPriceUsd(apiKey, token);
+  if (currentPrice === undefined && !dryRun) {
+    const reason = `No current ${token} price; not buying without one`;
+    if (!opts.json) log("dca", `Skipped: ${reason}`);
+    return {
+      token, price: 0, amount, chain,
+      executed: false, dryRun: false,
+      skipped: true, skipReason: reason,
+    };
+  }
+  const price = currentPrice ?? 0;
 
-  if (!opts.json) log("dca", `${token}: ${formatUsd(price)}`);
+  if (!opts.json) log("dca", currentPrice === undefined ? `${token}: price unavailable` : `${token}: ${formatUsd(price)}`);
+  if (!dryRun) return runLiveBuy(apiKey, { fromToken: "USDC", toToken: token, amount, chain }, price, opts.json);
 
   const result: DCAResult = {
     token, price, amount, chain,
@@ -184,97 +226,109 @@ export async function executeDCA(
     dryRun,
   };
 
-  if (dryRun) {
-    const quote = await client.getQuote("USDC", token, numericAmount, chain);
-    result.quoteId = quote.id;
-    result.toAmount = quote.toAmount;
-    if (opts.json) {
-      logJson({ strategy: "dca", action: "dry_run", ...result });
-    } else {
-      log("dca", `DRY RUN: Would buy ${amount} USDC → ${quote.toAmount} ${token} on ${chain}`);
-      log("dca", `  Rate: 1 ${token} = ${formatUsd(price)} | Via: ${quote.dex || "auto"}`);
-    }
+  const quote = await client.getQuote("USDC", token, numericAmount, chain);
+  result.quoteId = quote.id;
+  result.toAmount = quote.toAmount;
+  if (opts.json) {
+    logJson({ strategy: "dca", action: "dry_run", ...result });
   } else {
-    const receipt = await runManagedExecution({
-      apiKey,
-      strategy: "dca",
-      actionKey: "buy",
-      terms: { fromToken: "USDC", toToken: token, amount, chain },
-      getQuote: async () => {
-        const quote = await client.getQuote("USDC", token, numericAmount, chain);
-        return { id: quote.id, toAmount: quote.toAmount };
-      },
-      walletAddress: process.env.SUWAPPU_MANAGED_WALLET_ADDRESS,
-      context: { price, decisionAt: new Date().toISOString() },
-    });
-    const intent = receipt.intent;
-    const recordedPrice = typeof intent.context?.price === "number" ? intent.context.price : price;
+    log("dca", `DRY RUN: Would buy ${amount} USDC → ${quote.toAmount} ${token} on ${chain}`);
+    log("dca", `  Rate: ${price > 0 ? `1 ${token} = ${formatUsd(price)}` : "unavailable"} | Via: ${quote.dex || "auto"}`);
+  }
+  return result;
+}
 
-    result.price = recordedPrice;
-    result.intentId = intent.id;
-    result.quoteId = intent.quoteId;
-    result.toAmount = intent.actualToAmount ?? intent.quotedToAmount;
-    result.swapId = intent.swapId;
-    result.swapStatus = intent.swapStatus ?? intent.phase;
-    result.txHash = intent.txHash;
-    result.submitted = ["submitting", "submitted", "outcome_unknown"].includes(intent.phase);
+function liveCapReason(amount: number): string | undefined {
+  const maxTradeUsd = Number(process.env.SUWAPPU_MAX_TRADE_USD ?? "1000");
+  if (!Number.isFinite(maxTradeUsd) || maxTradeUsd <= 0) {
+    return "SUWAPPU_MAX_TRADE_USD must be a positive number for live DCA";
+  }
+  if (amount > maxTradeUsd) {
+    return `DCA amount ${amount} exceeds live cap ${maxTradeUsd}; change SUWAPPU_MAX_TRADE_USD deliberately to raise it`;
+  }
+  return undefined;
+}
 
-    // Accounting and learning only consume a reconciled terminal success with a
-    // final amount from the status record. A quote amount is never a fill.
-    if (intent.phase === "completed" && intent.actualToAmount) {
-      result.executed = true;
-      result.toAmount = intent.actualToAmount;
-      const history = loadHistory();
-      if (!history.some((entry) => entry.intentId === intent.id)) {
-        history.push({
-          timestamp: typeof intent.context?.decisionAt === "string" ? intent.context.decisionAt : intent.createdAt,
-          token,
-          amount: intent.actualFromAmount ?? amount,
-          price: recordedPrice,
-          toAmount: intent.actualToAmount,
-          chain,
-          executionStatus: "completed",
-          intentId: intent.id,
-          quoteId: intent.quoteId,
-          swapId: intent.swapId,
-          txHash: intent.txHash,
-        });
-        saveHistory(history);
-      }
-      markExecutionAccounted(intent.id);
-    }
+/** Submit or resume one live buy, and account it only once it is confirmed. */
+async function runLiveBuy(
+  apiKey: string,
+  terms: EconomicTerms,
+  price: number,
+  json?: boolean,
+): Promise<DCAResult & { approvalExpired?: boolean }> {
+  const receipt = await runManagedExecution({
+    apiKey,
+    strategy: "dca",
+    actionKey: "buy",
+    terms,
+    getQuote: () => getManagedQuote(apiKey, terms),
+    walletAddress: process.env.SUWAPPU_MANAGED_WALLET_ADDRESS,
+    context: { price, decisionAt: new Date().toISOString() },
+  });
+  const intent = receipt.intent;
+  const result: DCAResult = {
+    token: terms.toToken,
+    price: typeof intent.context?.price === "number" ? intent.context.price : price,
+    amount: terms.amount,
+    chain: terms.chain,
+    executed: false,
+    dryRun: false,
+    intentId: intent.id,
+    quoteId: intent.quoteId,
+    toAmount: intent.actualToAmount ?? intent.quotedToAmount,
+    swapId: intent.swapId,
+    swapStatus: intent.swapStatus ?? intent.phase,
+    txHash: intent.txHash,
+    submitted: ["submitting", "submitted", "outcome_unknown", "needs_review"].includes(intent.phase),
+    phase: intent.phase,
+  };
 
-    const action = result.executed
-      ? "confirmed"
-      : intent.phase === "failed"
-        ? "failed"
-        : intent.phase;
-    if (opts.json) {
-      logJson({
-        strategy: "dca",
-        action,
+  // Accounting and learning only consume a reconciled terminal success with a
+  // final amount from the status record. A quote amount is never a fill.
+  if (intent.phase === "completed" && intent.actualFromAmount && intent.actualToAmount) {
+    result.executed = true;
+    const history = loadHistory();
+    if (!history.some((entry) => entry.intentId === intent.id)) {
+      history.push({
+        timestamp: typeof intent.context?.decisionAt === "string" ? intent.context.decisionAt : intent.createdAt,
+        token: terms.toToken,
+        amount: intent.actualFromAmount,
+        price: result.price,
+        toAmount: intent.actualToAmount,
+        chain: terms.chain,
+        executionStatus: "completed",
         intentId: intent.id,
-        simulation: receipt.simulation,
-        error: intent.error,
-        ...result,
+        quoteId: intent.quoteId,
+        swapId: intent.swapId,
+        txHash: intent.txHash,
       });
-    } else if (result.executed) {
-      log("dca", `CONFIRMED: ${result.amount} USDC → ${intent.actualToAmount} ${token} | Swap ${intent.swapId}`);
-      if (intent.txHash) log("dca", `  TX: ${intent.txHash}`);
-    } else if (intent.phase === "failed") {
-      log("dca", `NOT EXECUTED: ${intent.error ?? intent.swapStatus ?? "failed"}`);
-    } else if (intent.phase === "outcome_unknown") {
-      log("dca", `OUTCOME UNKNOWN: intent ${intent.id}. The same idempotency key will be reused; do not create a replacement trade.`);
-      if (intent.error) log("dca", `  ${intent.error}`);
-    } else if (intent.phase === "completed") {
-      log("dca", `COMPLETED swap ${intent.swapId ?? intent.id}, but final amounts are unavailable; accounting remains on hold until reconciliation returns them.`);
-    } else {
-      log("dca", `SUBMITTED: intent ${intent.id}${intent.swapId ? ` | Swap ${intent.swapId}` : ""} (${intent.swapStatus ?? intent.phase})`);
-      log("dca", "  Not counted as a fill yet; rerun to reconcile status.");
+      saveHistory(history);
     }
+    markExecutionAccounted(intent.id);
+  } else {
+    result.note = describeExecution(intent);
   }
 
-  return result;
+  if (json) {
+    logJson({
+      strategy: "dca",
+      action: result.executed ? "confirmed" : intent.phase,
+      simulation: receipt.simulation,
+      error: intent.error,
+      ...(intent.approvalId ? {
+        approvalId: intent.approvalId,
+        approvalStatus: intent.approvalStatus,
+        approvalExpiresAt: intent.approvalExpiresAt,
+      } : {}),
+      ...result,
+    });
+  } else if (result.executed) {
+    log("dca", `CONFIRMED: ${intent.actualFromAmount} ${terms.fromToken} → ${intent.actualToAmount} ${terms.toToken} | Swap ${intent.swapId}`);
+    if (intent.txHash) log("dca", `  TX: ${intent.txHash}`);
+  } else {
+    log("dca", result.note ?? intent.phase);
+  }
+  return { ...result, approvalExpired: intent.approvalStatus === "expired" };
 }
 
 /** Fetch Fear & Greed Index (free API) */
