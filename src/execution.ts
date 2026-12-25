@@ -398,7 +398,7 @@ export function describeExecution(intent: ExecutionIntent): string {
   const reason = intent.error ? ` ${intent.error.replace(/\.$/, "")}.` : "";
   switch (intent.phase) {
     case "awaiting_approval":
-      return `AWAITING APPROVAL: nothing has been sent. Approval ${intent.approvalId} is ${intent.approvalStatus ?? "pending"}`
+      return `AWAITING APPROVAL: ${intent.ambiguousAt ? "an earlier submission may have executed" : "nothing has been sent"}. Approval ${intent.approvalId} is ${intent.approvalStatus ?? "pending"}`
         + `${intent.approvalExpiresAt ? ` and expires ${intent.approvalExpiresAt}` : ""}.`
         + ` Once the wallet owner approves it, run the same command with --execute again.${reason}`;
     case "outcome_unknown":
@@ -446,11 +446,11 @@ export async function settleExecution(
       const other = entries.find((candidate) => candidate.id !== intentId && candidate.swapId === decision.swapId);
       if (other) throw new Error(`Swap ${decision.swapId} already belongs to intent ${other.id}`);
       const status = await getManagedSwapStatus(apiKey, decision.swapId);
+      const amount = Number(tokenAmount(status.fromAmount ?? "", entry.terms.amount, entry.fromDecimals));
       if (
         status.fromToken?.toUpperCase() !== entry.terms.fromToken.toUpperCase()
         || status.toToken?.toUpperCase() !== entry.terms.toToken.toUpperCase()
-        || !status.fromAmount
-        || !tokenAmount(status.fromAmount, entry.terms.amount, entry.fromDecimals)
+        || !(Math.abs(amount / Number(entry.terms.amount) - 1) < 1e-3)
       ) {
         throw new Error(`Swap ${decision.swapId} does not match this trade; nothing was changed`);
       }
@@ -621,9 +621,12 @@ async function runManagedExecutionUnlocked(args: RunManagedExecutionArgs): Promi
       // For an approved trade, the approval itself later shows whether it ran.
       if (!approvalId) intent.ambiguousAt ??= new Date().toISOString();
     } else if (approvalId) {
-      // Not executed. Keep the intent only while the approval is still unused,
-      // for example when the price is below the approved minimum.
-      intent.phase = await refreshApproval(args.apiKey, intent, () => {}) ? "awaiting_approval" : "failed";
+      // This request was refused, for example because the price is below the
+      // approved minimum. The approval decides what happens next: unused keeps
+      // the intent, lapsed closes it, and used needs a person, because an
+      // earlier submission of it may have gone through.
+      intent.phase = "awaiting_approval";
+      await refreshApproval(args.apiKey, intent, () => {});
     } else if (intent.ambiguousAt) {
       // This refusal says nothing about the earlier submission.
       intent.phase = "outcome_unknown";
