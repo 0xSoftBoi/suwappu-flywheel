@@ -1,6 +1,36 @@
 # Changelog
 
-## Unreleased
+## 2.1.0 — 2026-12-25
+
+### Money safety
+
+- treat HTTP 400 without `success: false` from managed execution as outcome-unknown; the API reports unconfirmed broadcasts that way, and Flywheel used to record them as failed and could trade again;
+- keep an intent open when a retry is refused but its first submission may have executed;
+- hold swaps reported as `unknown`, or failed with a transaction hash, in a new `needs_review` phase;
+- convert swap amounts from base units before accounting, and correct DCA, grid and learning rows that earlier versions stored unconverted;
+- skip the action when a price is missing; it was read as 0, which could trip every trailing grid sell and log a full drawdown;
+- check the USDC balance of the managed wallet, not of the watched `WALLET_ADDRESS`, before a live buy;
+- discard a decision whose quote or simulation request fails instead of executing it on a later run.
+
+### Added
+
+- approvals: save `approval_id` on HTTP 202, follow the decision, and submit only once it is approved;
+- `executions --settle <intent-id>` with `--swap-id` or `--not-executed` closes an intent that cannot settle by itself;
+- show the API's own message when prediction markets are not available in a region.
+
+### Changed
+
+- **live commands now require `SUWAPPU_MANAGED_WALLET_ADDRESS`**, verified against the API key; without it the API refuses every managed swap;
+- a live DCA run finishes an earlier unfinished buy with its original terms instead of failing when today's amount differs;
+- prices, quotes and SDK calls follow `SUWAPPU_API_URL`; some were fixed to production;
+- move to Bun 1.4.5, TypeScript 7.1.2 and commander 15.1.0, and point Dependabot at the Bun lockfile.
+
+### Fixed
+
+- `--interval`, `--limit` and `--chain` used their default as the number base, so `watch --interval 300` scanned without a pause and `--limit 50` returned 100;
+- lending markets without a reported supply, the TUI's utilization figure (100 times too high), and the CLI's reported version.
+
+### Repository
 
 - Add a contributor release contract that makes managed-execution, idempotency, reconciliation, accounting, and strategy-evidence invariants explicit.
 

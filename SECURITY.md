@@ -38,8 +38,8 @@ Every managed action must keep the following boundary:
 5. reconcile status; and
 6. account only terminal-success final amounts.
 
-Timeout/network failure, HTTP 408/5xx, or a malformed successful submission
-can mean the outcome is unknown. Preserve the intent/key and reconcile before
+Timeout/network failure, HTTP 408/5xx, HTTP 400 without `success: false`, or a
+malformed successful submission can mean the outcome is unknown. Preserve the intent/key and reconcile before
 creating any replacement action.
 
 ## Durable-state boundary
@@ -66,7 +66,7 @@ Do not add API keys, wallet addresses, quote/swap IDs, request/response bodies,
 strategy inputs, or raw error bodies to this event stream.
 
 CI blocks high/critical advisories reported by `bun audit`, builds the container
-contract, and runs CodeQL. Dependabot remains enabled for npm and GitHub Actions.
+contract, and runs CodeQL. Dependabot remains enabled for Bun packages and GitHub Actions.
 Re-evaluate advisories rather than adding broad permanent ignores.
 
 See [`docs/OPERATIONS.md`](docs/OPERATIONS.md) for the deployment contract,

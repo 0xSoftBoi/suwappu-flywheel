@@ -26,11 +26,11 @@ The live lifecycle is intentionally explicit:
 2. obtain a fresh quote;
 3. simulate it with `POST /v1/agent/swap/simulate`;
 4. persist one durable `Idempotency-Key` **before** submission;
-5. submit through `POST /v1/agent/swap/execute`;
+5. submit through `POST /v1/agent/swap/execute`, or wait for the wallet owner when a policy asks for approval;
 6. reconcile the returned `swap_id` through `GET /v1/agent/swap/status/:id`;
 7. only after terminal success update holdings, P&L, history, or learning state.
 
-A timeout/5xx can leave the on-chain outcome unknown. Flywheel reuses the persisted intent instead of minting a replacement trade. `src/execution.ts` is the reference implementation of that boundary.
+A timeout, a 5xx or an HTTP 400 without `success: false` can leave the on-chain outcome unknown. Flywheel reuses the persisted intent instead of minting a replacement trade. `src/execution.ts` is the reference implementation of that boundary.
 
 ## Where this fits vs mature trading OSS
 
@@ -51,7 +51,7 @@ Treat Flywheel's strategy results as examples to evaluate, not evidence of a pro
 
 ## Quick start
 
-Requirements: [Bun](https://bun.sh) 1.3.14+ (CI is pinned to 1.3.14).
+Requirements: [Bun](https://bun.sh) 1.4.5+ (CI is pinned to 1.4.5).
 
 ```bash
 git clone https://github.com/0xSoftBoi/suwappu-flywheel.git
@@ -102,7 +102,7 @@ exist. See [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
 | `predict` | Screen YES+NO price-sum deviations | None |
 | `grid` | Check take-profit levels | `--execute` |
 | `status` | API/wallet dashboard | None |
-| `executions` | Inspect the durable execution journal; `--reconcile` only polls known swaps | None |
+| `executions` | Inspect the durable execution journal; `--reconcile` only polls known swaps and approvals; `--settle` closes an unresolved intent | None |
 | `watch` | Repeat read-only market scans | None |
 | `portfolio` | Local risk/strategy report | None |
 | `run` | Run the DCA + grid reference workflow | `--execute` |
@@ -133,6 +133,10 @@ bun run src/cli.ts run --execute
 bun run src/cli.ts executions
 bun run src/cli.ts executions --reconcile
 
+# Close an unresolved intent after checking your swap history
+bun run src/cli.ts executions --settle <intent-id> --swap-id <id>
+bun run src/cli.ts executions --settle <intent-id> --not-executed
+
 # Paper and live scalper state are intentionally separate
 bun run src/cli.ts scalp --amount 2
 bun run src/cli.ts scalp --amount 2 --execute
@@ -153,7 +157,9 @@ curl -X POST https://api.suwappu.bot/v1/agent/wallets \
   -H "Authorization: Bearer $SUWAPPU_API_KEY"
 ```
 
-Configure wallet policies before funding or enabling live strategies. If you know the managed wallet address, `SUWAPPU_MANAGED_WALLET_ADDRESS` lets the preflight simulation run wallet-dependent checks. It is optional; it is not a private key.
+Configure wallet policies before funding or enabling live strategies. Live commands require `SUWAPPU_MANAGED_WALLET_ADDRESS`. Flywheel checks that it is a managed EVM wallet of your API key and binds every live quote to it, because the API refuses to execute a quote made for another address. It is not a private key. Live mode is EVM only.
+
+When an organization policy requires approval, the API answers with an `approval_id` and sends nothing. Flywheel saves it and shows `awaiting_approval`. The wallet owner has about 15 minutes to decide. Run the same command with `--execute` again after they approve: Flywheel checks the approval, gets a fresh quote, simulates it, and submits with the same idempotency key. `executions --reconcile` shows the decision but never submits.
 
 `WALLET_ADDRESS` has a different purpose in this example: portfolio/balance monitoring. Do not confuse an observation address with execution authority.
 
@@ -163,7 +169,7 @@ For self-custody, use `POST /v1/agent/swap` to prepare an **unsigned** transacti
 
 - The scalper's default mode is **paper**, and paper state lives in `scalper-paper-state.json`. Live state lives separately in `scalper-live-state.json`.
 - Paper exits use a fresh Suwappu quote. They are still simulations, not observed fills.
-- DCA/grid accounting consumes only reconciled terminal successes and final status amounts. Quote output is preserved as an estimate, not relabeled as a fill.
+- DCA/grid accounting consumes only reconciled terminal successes and the amounts on the swap record, converted from base units. The API currently records the output it expected at execution there, not the amount that landed, so compare holdings with the wallet balance.
 - DCA learning records a later observed price (15m, then 1h, then 24h as those windows mature). Kelly/attribution uses the most mature observed return, never the entry-price quote discrepancy as if it were later P&L.
 - Pre-upgrade DCA/grid rows were recorded at submission time and therefore cannot prove finality. The current code excludes those legacy rows from verified accounting instead of silently trusting them.
 - The arb scanner's bridge/gas/slippage model is a **screening estimate**. It does not model an atomic two-leg workflow, so live arb execution is intentionally disabled.
@@ -187,9 +193,9 @@ Trading profit is uncertain. Product revenue is a different problem. A lower-ris
 
 ## SDK version boundary
 
-As of this repository update, npm publishes `@suwappu/sdk@0.4.0`. The `suwappubot` monorepo contains 0.6.0 source APIs including managed execution, simulation, self-custody preparation, wallets, policies, approvals, audit, and kill-switch helpers.
+As of December 2026, npm publishes `@suwappu/sdk@0.4.0`. The `suwappubot` monorepo contains 0.6.0 source APIs including managed execution, simulation, self-custody preparation, wallets, policies, approvals, audit, and kill-switch helpers.
 
-Until 0.6.x is published, Flywheel keeps quote construction on the installable SDK and isolates the newer current REST contracts in `src/suwappu.ts`. That is deliberate: examples should install today rather than depend on an unpublished package version.
+Until 0.6.x is published, Flywheel uses the installable SDK for scans and paper quotes, which are price information only. Live quotes, simulation, approvals, execution and status use the current REST contracts in `src/suwappu.ts`, because SDK 0.4.0 cannot bind a quote to a wallet. That is deliberate: examples should install today rather than depend on an unpublished package version.
 
 ## Safety boundaries
 
@@ -197,8 +203,10 @@ Until 0.6.x is published, Flywheel keeps quote construction on the installable S
 - Every fresh live quote is simulated before submission.
 - Every live intent persists a server-compatible idempotency key before submission.
 - Known pending swaps are reconciled instead of resubmitted.
-- Outcome-unknown requests keep the same intent; do not create a replacement economic action.
-- HTTP 408, transport failure, timeout, 5xx, or a malformed managed-execution success are outcome-unknown after submission begins.
+- Outcome-unknown requests keep the same intent; do not create a replacement economic action. A later refusal does not close them.
+- HTTP 408, HTTP 400 without `success: false`, transport failure, timeout, 5xx, or a malformed managed-execution success are outcome-unknown after submission begins.
+- A swap reported as `unknown`, or failed with a transaction hash, stops new actions of that kind until you settle it.
+- A missing price skips the action. It is never treated as a price of zero.
 - DCA and scalper buys are capped by `SUWAPPU_MAX_TRADE_USD` (default `1000`) unless you deliberately change it; invalid live cap configuration fails closed.
 - The scalper never invents an account balance for Kelly sizing. Set `SUWAPPU_SCALPER_USDC_BUDGET` only when you want percentage sizing against an explicit strategy budget.
 - The scalper has hourly-trade, daily-loss, cooldown, and stop guards. They are example controls, not guarantees.

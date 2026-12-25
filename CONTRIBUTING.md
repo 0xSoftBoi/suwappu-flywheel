@@ -4,7 +4,7 @@ Thanks for improving Suwappu Flywheel. This repository is both a standalone stra
 
 ## Release gate
 
-Use Bun 1.3.14 or newer and the committed lockfile:
+Use Bun 1.4.5 or newer and the committed lockfile:
 
 ```bash
 bun install --frozen-lockfile
@@ -28,7 +28,11 @@ Preserve these rules:
 - paper/read-only operation remains the default; execution is an explicit capability;
 - a live action uses a fresh quote and must pass simulation before managed submission;
 - one economic intent and its idempotency key are durable before submission can become ambiguous;
-- transport failure, timeout, HTTP 408/5xx, or malformed successful submission is outcome-unknown rather than proven failure;
+- transport failure, timeout, HTTP 408/5xx, HTTP 400 without `success: false`, or malformed successful submission is outcome-unknown rather than proven failure;
+- a refusal of a retry never closes an intent whose earlier submission may have executed;
+- live quotes are bound to the verified managed wallet; an unbound quote is price information only;
+- an approval is polled, not assumed, and an approved trade still passes the `--execute`, quote and simulation gates;
+- a missing price stops the action and is never read as zero;
 - retrying one economic action reuses its durable key; a known `swap_id` is reconciled instead of resubmitted;
 - holdings, P&L, history, rewards, and learning state consume terminal final amounts, not optimistic quote amounts or request acceptance;
 - authoritative financial JSON fails closed on corruption and is never deleted to make a live run continue;

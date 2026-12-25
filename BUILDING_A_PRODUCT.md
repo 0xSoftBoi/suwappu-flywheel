@@ -85,10 +85,11 @@ For managed execution, the relevant REST flow is:
 POST /v1/agent/quote
 POST /v1/agent/swap/simulate
 POST /v1/agent/swap/execute       # Idempotency-Key header
+GET  /v1/agent/approvals/:id      # after HTTP 202 with approval_id
 GET  /v1/agent/swap/status/:id
 ```
 
-`src/execution.ts` persists the idempotency key before submission. If execution hits a timeout/network failure, HTTP 408/5xx, or malformed successful response, the same economic intent keeps the same key and is marked outcome-unknown. If a `swap_id` is already known, the code polls status instead of submitting again.
+`src/execution.ts` persists the idempotency key before submission. If execution hits a timeout/network failure, HTTP 408/5xx, HTTP 400 without `success: false`, or malformed successful response, the same economic intent keeps the same key and is marked outcome-unknown. If a `swap_id` is already known, the code polls status instead of submitting again.
 
 Flywheel 2.x makes local authoritative state fail closed on corruption and writes it atomically, but the local store is still **single writer**. In a production multi-worker service, move that journal to a transactional database with a unique economic-intent constraint and locking/leases. Durable files are not a distributed-systems claim.
 
