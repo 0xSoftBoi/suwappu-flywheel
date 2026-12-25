@@ -1,11 +1,19 @@
 version: 2
 updates:
-  - package-ecosystem: "npm"
+  # "npm" cannot update bun.lock, so its pull requests fail a frozen install.
+  - package-ecosystem: "bun"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
     open-pull-requests-limit: 5
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
