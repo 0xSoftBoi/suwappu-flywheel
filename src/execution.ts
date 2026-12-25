@@ -133,10 +133,15 @@ function acquireExecutionLock(): () => void {
     throw error;
   }
 
-  return () => {
+  const release = () => {
+    process.off("exit", release);
     closeSync(fd);
     unlinkSync(path);
   };
+  // A signal handler that calls process.exit() skips `finally`. The journal is
+  // already durable, so a stopped daemon must not lock out its own restart.
+  process.once("exit", release);
+  return release;
 }
 
 function isExecutionJournal(value: unknown): boolean {
