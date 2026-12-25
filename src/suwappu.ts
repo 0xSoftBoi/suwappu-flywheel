@@ -318,6 +318,8 @@ export async function getManagedQuote(
   const amount = Number(terms.amount);
   const fromDecimals = body.from_token?.decimals;
   const toDecimals = body.to_token?.decimals;
+  // The API cuts the amount to the token's smallest unit.
+  const tolerance = amount * 1e-6 + 10 ** -(fromDecimals ?? 0);
   if (
     !body.quote_id
     || body.chain_type !== "evm"
@@ -325,7 +327,7 @@ export async function getManagedQuote(
     || body.to_token?.symbol?.toUpperCase() !== terms.toToken.toUpperCase()
     || !Number.isInteger(fromDecimals)
     || !Number.isInteger(toDecimals)
-    || !(Math.abs(Number(body.amount_in) - amount) <= amount * 1e-6)
+    || !(Math.abs(Number(body.amount_in) - amount) <= tolerance)
     || !(Number(body.amount_out) > 0)
   ) {
     throw new Error("Quote response does not match the requested trade; refusing to execute it");
