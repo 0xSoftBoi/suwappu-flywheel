@@ -61,6 +61,8 @@ export interface ExecutionIntent {
   approvalStatus?: ApprovalStatus;
   approvalReason?: string;
   approvalExpiresAt?: string;
+  /** Last time the approval itself was submitted for execution. */
+  approvalSubmittedAt?: string;
   /** Set when an operator closed the intent after checking swap history. */
   settledAt?: string;
   swapId?: string;
@@ -96,6 +98,13 @@ export class ExecutionLockError extends Error {
     this.name = "ExecutionLockError";
   }
 }
+
+/**
+ * The server checks expiry before it re-quotes an approved trade and does not
+ * check it again when it uses the approval, so a request that lost its answer
+ * can still execute shortly after the approval has lapsed.
+ */
+const APPROVAL_IN_FLIGHT_MS = 5 * 60 * 1000;
 
 function stateDir(): string {
   return process.env.SUWAPPU_FLYWHEEL_STATE_DIR ?? join(homedir(), ".suwappu-flywheel");
@@ -373,9 +382,13 @@ async function refreshApproval(
     // The server keeps reporting a granted approval as approved after it lapses.
     const lapsed = approval.status === "approved"
       && Date.parse(entry.approvalExpiresAt ?? "") <= Date.now();
-    entry.approvalStatus = lapsed ? "expired" : approval.status;
+    const inFlight = Date.now() - Date.parse(entry.approvalSubmittedAt ?? "") < APPROVAL_IN_FLIGHT_MS;
+    entry.approvalStatus = lapsed && !inFlight ? "expired" : approval.status;
 
-    if (entry.approvalStatus === "consumed") {
+    if (lapsed && inFlight) {
+      entry.phase = "outcome_unknown";
+      entry.error = "The approval lapsed right after it was submitted; checking again for a few minutes before closing it";
+    } else if (entry.approvalStatus === "consumed") {
       entry.phase = "needs_review";
       entry.error = "The approval was used but no swap ID was received, so the trade may have executed";
     } else if (entry.approvalStatus === "denied" || entry.approvalStatus === "expired") {
@@ -588,6 +601,7 @@ async function runManagedExecutionUnlocked(args: RunManagedExecutionArgs): Promi
   // request. A crash after this write is safely retried with the same key.
   intent.phase = "submitting";
   intent.submittedAt ??= new Date().toISOString();
+  if (approvalId) intent.approvalSubmittedAt = new Date().toISOString();
   intent.error = undefined;
   saveEntry(intent);
 
